@@ -1,0 +1,129 @@
+---
+# Run with the default linear strategy: finish the build on both nodes before any restart.
+- name: Ensure both Keycloak nodes are targeted
+  ansible.builtin.assert:
+    that:
+      - ansible_play_hosts_all | length == 2
+      - ansible_play_hosts_all | map('extract', hostvars, 'node') | map('int') | sort | list == [1, 2]
+      - not ansible_check_mode
+    fail_msg: 'Требуются два хоста docker с node 1 и 2. Для проверки используйте --syntax-check.'
+
+- name: Refuse to replace an unmanaged Compose override
+  ansible.builtin.shell: |
+    set -eu
+    for f in compose.override.yml compose.override.yaml docker-compose.override.yml docker-compose.override.yaml; do
+      if [ -e "$f" ] || [ -L "$f" ]; then
+        [ "$f" = compose.override.yaml ] && [ ! -L "$f" ] && grep -Fxq '# Managed by Ansible (technical-login)' "$f" || exit 1
+      fi
+    done
+    test "$(docker compose config --services)" = keycloak
+    docker image inspect --format '{% raw %}{{.Id}}{% endraw %}' "$(docker compose config --images)"
+  args:
+    chdir: "{{ dir_compose }}"
+  register: kc_target
+  changed_when: false
+
+- name: Verify the same exact Keycloak image on both hosts
+  ansible.builtin.assert:
+    that:
+      - kc_target.stdout is match('^sha256:[a-f0-9]{64}$')
+      - kc_target.stdout == hostvars[ansible_play_hosts_all[0]].kc_target.stdout
+
+- name: Ensure both live containers match Compose and are ready
+  when: kc_spionly | default(false) | bool
+  block:
+    - name: Verify the active image before building without a Keycloak upgrade
+      ansible.builtin.shell: |
+        set -eu
+        test "$(docker inspect --format '{% raw %}{{.Image}}{% endraw %}' keycloak)" = "{{ kc_target.stdout }}"
+        test "$(docker compose ps -q keycloak)" = "$(docker inspect --format '{% raw %}{{.Id}}{% endraw %}' keycloak)"
+      args:
+        chdir: "{{ dir_compose }}"
+      changed_when: false
+    - name: Check both nodes before changing either one
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9000/health/ready
+        use_proxy: false
+
+- name: Create temporary build directory for the SPI only
+  ansible.builtin.tempfile:
+    state: directory
+    prefix: kc-build-
+  register: kc_build
+
+- name: Compile and test using Keycloak's bundled libraries
+  block:
+    - name: Prepare read-only build input
+      ansible.builtin.file:
+        path: "{{ kc_build.path }}/source"
+        state: directory
+        mode: '0755'
+
+    - name: Copy only source and tests, never deployment credentials
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/technical-login/{{ item }}"
+        dest: "{{ kc_build.path }}/source/"
+        directory_mode: '0755'
+        mode: '0644'
+      loop: [build.sh, build-docker.sh, src, tests, META-INF]
+
+    - name: Compile provider and run tests in a temporary JDK
+      ansible.builtin.command:
+        argv: [sh, build-docker.sh, "{{ kc_target.stdout }}", "{{ kc_jdk_image | default('eclipse-temurin:21-jdk') }}"]
+        chdir: "{{ kc_build.path }}/source"
+      register: kc_compile
+
+    - name: Report tested Keycloak version
+      ansible.builtin.debug:
+        var: kc_compile.stdout_lines
+
+    - name: Calculate JAR checksum
+      ansible.builtin.stat:
+        path: "{{ kc_build.path }}/source/technical-login.jar"
+        checksum_algorithm: sha256
+      register: kc_artifact
+
+    - name: Require identical provider builds on both nodes
+      ansible.builtin.assert:
+        that:
+          - kc_artifact.stat.checksum == hostvars[ansible_play_hosts_all[0]].kc_artifact.stat.checksum
+
+    - name: Stage immutable provider for rolling restart
+      ansible.builtin.copy:
+        remote_src: true
+        src: "{{ kc_build.path }}/source/technical-login.jar"
+        dest: "{{ dir_compose }}/technical-login-{{ kc_artifact.stat.checksum }}.jar"
+        mode: '0644'
+  always:
+    - name: Clean up this build only
+      ansible.builtin.file:
+        path: "{{ kc_build.path }}"
+        state: absent
+
+- name: Mount the selected JAR without replacing the providers directory
+  ansible.builtin.copy:
+    dest: "{{ dir_compose }}/compose.override.yaml"
+    mode: '0644'
+    backup: true
+    content: |
+      # Managed by Ansible (technical-login)
+      services:
+        keycloak:
+          volumes:
+            - ./technical-login-{{ kc_artifact.stat.checksum }}.jar:/opt/keycloak/providers/technical-login.jar:ro
+
+- name: Confirm effective read-only mount and unchanged image before any restart
+  ansible.builtin.shell: |
+    set -eu
+    test "$(docker image inspect --format '{% raw %}{{.Id}}{% endraw %}' "$(docker compose config --images)")" = "{{ kc_target.stdout }}"
+    docker compose config --format json | python3 -c '
+    import json,sys
+    service = json.load(sys.stdin)["services"]["keycloak"]
+    mounts = [v for v in service["volumes"] if v["target"] == "/opt/keycloak/providers/technical-login.jar"]
+    if len(mounts) != 1 or not mounts[0].get("read_only") or not mounts[0]["source"].endswith("/technical-login-{{ kc_artifact.stat.checksum }}.jar"):
+        sys.exit("Provider not mounted")
+    if "--optimized" in service.get("command", []):
+        sys.exit("An optimized image needs a separate Keycloak build")'
+  args:
+    chdir: "{{ dir_compose }}"
+  changed_when: false
