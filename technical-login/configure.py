@@ -14,6 +14,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 PLUGIN = "technical-login-registration"
 BUILTIN = "registration-user-creation"
+USER_ATTRIBUTE = "user-attribute-ldap-mapper"
+FULL_NAME = "full-name-ldap-mapper"
 FLAGS = {
     "registrationEmailAsUsername": False,
     "loginWithEmailAllowed": True,
@@ -96,11 +98,79 @@ def read_settings(realm):
     return {k: realm[k] for k in ["registrationFlow", *FLAGS]}
 
 
+def attr(component, key, fallback=""):
+    return (component["config"].get(key) or [fallback])[0]
+
+
+def check_mappers(mappers):
+    # Report only mapping metadata. Never dump a component, its defaults or credentials.
+    by_target = {}
+    delayed = []
+    for mapper in mappers:
+        kind = mapper["providerId"]
+        if kind == USER_ATTRIBUTE:
+            target = attr(mapper, "ldap.attribute")
+            source = attr(mapper, "user.model.attribute")
+            if (
+                source.lower() != "username"
+                and attr(mapper, "is.mandatory.in.ldap").lower() == "true"
+                and attr(mapper, "attribute.force.default", "true").lower() == "false"
+                and not attr(mapper, "attribute.default.value").strip()
+            ):
+                delayed.append(target)
+        elif kind == FULL_NAME:
+            target = attr(mapper, "ldap.full.name.attribute", "cn")
+            source = "Full Name"
+        elif kind == "hardcoded-ldap-attribute-mapper":
+            target = attr(mapper, "ldap.attribute.name")
+            source = "Hardcoded"
+        else:
+            continue
+        by_target.setdefault(target.lower(), []).append(mapper)
+        if target.lower() in ("samaccountname", "cn", "mail", "userprincipalname"):
+            print(f"LDAP {source} → {target} • {kind} • read.only={attr(mapper, 'read.only', 'false')}")
+
+    def unique(target):
+        matches = by_target.get(target.lower(), [])
+        check(matches, f"Нет маппера для {target}. Проверьте LDAP → Mappers.")
+        return one(matches, f"Несколько мапперов для {target}. Проверьте конфликт в LDAP → Mappers.")
+
+    def maps_from(mapper, model):
+        return (
+            mapper["providerId"] == USER_ATTRIBUTE
+            and attr(mapper, "user.model.attribute").lower() == model
+            and attr(mapper, "is.binary.attribute", "false").lower() == "false"
+        )
+
+    def writable(mapper):
+        return attr(mapper, "read.only", "false").lower() == "false"
+
+    for model, target in [("username", "sAMAccountName"), ("email", "mail")]:
+        mapper = unique(target)
+        check(maps_from(mapper, model) and writable(mapper), f"Нет доступного для записи {model} → {target}")
+
+    cn = unique("cn")
+    if maps_from(cn, "username"):
+        # Keycloak includes read-only attributes on LDAP ADD, but skips them on UPDATE.
+        print("LDAP cn при создании совпадает с техническим логином.")
+        return
+    check(
+        cn["providerId"] == FULL_NAME and writable(cn),
+        "Для cn нужен username → cn или доступный для записи Full Name → cn.",
+    )
+    # Full Name falls back to username only while the profile has no first/last name.
+    # A deferred LDAP ADD might skip that initial DN, which Directory.finish verifies.
+    check(
+        not delayed,
+        "Full Name → cn несовместим с отложенным созданием записи. Проверьте обязательные атрибуты "
+        + ", ".join(delayed),
+    )
+    print("LDAP Full Name → cn. После создания Keycloak может переименовать CN по имени и фамилии.")
+    print("Проверьте право переименования в OU=Clients. Логином остаётся sAMAccountName.")
+
+
 def settings(api, realm, args):
     providers = api("/components?type=org.keycloak.storage.UserStorageProvider")
-
-    def attr(provider, key, fallback=""):
-        return provider["config"].get(key, [fallback])[0]
 
     ldap = one(
         (
@@ -140,18 +210,7 @@ def settings(api, realm, args):
         and group.lower().endswith("," + base.lower()),
         "Проверьте имя группы и домен",
     )
-    mappers = api("/components?parent=" + enc(ldap["id"]))
-    for model, target in [("username", "sAMAccountName"), ("username", "cn"), ("email", "mail")]:
-        check(
-            any(
-                m["providerId"] == "user-attribute-ldap-mapper"
-                and attr(m, "user.model.attribute") == model
-                and attr(m, "ldap.attribute").lower() == target.lower()
-                and attr(m, "read.only", "false") == "false"
-                for m in mappers
-            ),
-            f"Нет доступного для записи {model} → {target}",
-        )
+    check_mappers(api("/components?parent=" + enc(ldap["id"])))
     return {
         "ldapId": ldap["id"],
         "creationDn": relative + "," + base,

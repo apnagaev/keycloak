@@ -40,6 +40,8 @@ public class TestDirectory extends InMemoryOperationInterceptor {
     public static void main(String[] args) throws Exception {
         String secret=Files.readString(Path.of("secret")).trim();
         var config=new InMemoryDirectoryServerConfig(base);config.setSchema(null);
+        // AD updates group member links when the Full Name mapper renames the user.
+        config.setReferentialIntegrityAttributes("member");
         config.addAdditionalBindCredentials("CN=service,"+base,secret);
         config.addInMemoryOperationInterceptor(new TestDirectory());
         var ssl=new SSLUtil(new KeyStoreKeyManager("ldap.p12",secret.toCharArray(),"PKCS12",null),null);

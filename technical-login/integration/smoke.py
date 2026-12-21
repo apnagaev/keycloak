@@ -1,6 +1,7 @@
 """Only run from run.sh against the freshly created local servers."""
 
 import getpass
+import os
 import pathlib
 import re
 import secrets
@@ -127,6 +128,35 @@ def configure_flow(**changes):
     configure.run(args)
 
 
+def configure_test_cn(provider, mode):
+    """Vary the CN mapper only inside the disposable lab realm."""
+    mappers = get("/components?parent=" + provider["id"])
+    cn = next(m for m in mappers if m["name"] == "username-cn")
+    path = "/components/" + cn["id"]
+    if mode == "read-only":
+        cn["config"]["read.only"] = ["true"]
+        req("PUT", path, json=cn)
+    elif mode == "full-name":
+        req("DELETE", path)
+        req(
+            "POST",
+            "/components",
+            json={
+                "name": "full name",
+                "providerId": "full-name-ldap-mapper",
+                "providerType": cn["providerType"],
+                "parentId": provider["id"],
+                "config": {
+                    "ldap.full.name.attribute": ["cn"],
+                    "read.only": ["false"],
+                    "write.only": ["false"],
+                },
+            },
+        )
+    else:
+        assert mode == "username"
+
+
 def page(session, action, selector):
     resp = session.get(
         f"{url}/realms/{realm}/protocol/openid-connect/" + action,
@@ -175,6 +205,11 @@ def register(addr, pwd, bad=False, duplicate=False):
 
 def run():
     init()
+    provider = get("/components?type=org.keycloak.storage.UserStorageProvider")[0]
+    mode = os.getenv("TEST_CN_MAPPING", "username")
+    configure_test_cn(provider, mode)
+    path = "/components?parent=" + provider["id"]
+    mappings = get(path)
     initial = configure.read_settings(get(""))
     configure_flow()
     assert configure.read_settings(get("")) == initial
@@ -195,24 +230,30 @@ def run():
     time.sleep(1.1)
     entries = pathlib.Path("ldap-check.txt").read_text().lower()
     assert entries.count("samaccountname:") == 1
+    cn = "example customer" if mode == "full-name" else name
     for field in (
         "samaccountname: " + name,
         "mail: " + addr,
         "userprincipalname: " + name + "@example.org",
         "memberof: cn=registration,ou=groups,dc=example,dc=org",
-        "member: cn=" + name + ",ou=clients,",
+        "dn: cn=" + cn + ",ou=clients,",
+        "member: cn=" + cn + ",ou=clients,",
     ):
         assert field in entries, field
-    provider = get("/components?type=org.keycloak.storage.UserStorageProvider")[0]
     sync = req("POST", "/user-storage/" + provider["id"] + "/sync?action=triggerFullSync")
     assert sync["failed"] == 0 and sync["updated"] == 1
-    assert get("/users?email=" + addr)[0]["id"] == user["id"]
+    synced = get("/users?email=" + addr)[0]
+    assert synced["id"] == user["id"] and synced["username"] == name
+    assert synced["firstName"] == "Example" and synced["lastName"] == "Customer"
     auth(addr, pwd)
     configure_flow(rollback=True)
     assert configure.read_settings(get("")) == initial
     configure_flow(apply=True)
     auth(addr, pwd)
-    print("PASS: registration, duplicate, confirmation, UPN, membership, email login, sync and rollback")
+    assert {m["id"]: m for m in get(path)} == {m["id"]: m for m in mappings}
+    print(
+        f"PASS: CN={mode}, registration, duplicate, confirmation, UPN, membership, email login, sync and rollback"
+    )
 
 
 if __name__ == "__main__":

@@ -5,7 +5,8 @@
 
 | Атрибут | Пример |
 |---|---|
-| Keycloak username, AD sAMAccountName и cn | `cl_e70a0d4c311f52be` |
+| Keycloak username и AD sAMAccountName | `cl_e70a0d4c311f52be` |
+| AD cn при создании | `cl_e70a0d4c311f52be` |
 | AD userPrincipalName | `cl_e70a0d4c311f52be@example.org` |
 | Keycloak email и AD mail | `long.customer.name@example.org` |
 | Путь в AD | `OU=Clients,DC=example,DC=org` |
@@ -48,12 +49,28 @@ username на сервере и при отправке заменяет люб�
   Успешный Test authentication проверяет подключение с этими учётными данными, права записи проверяйте отдельно.
 - Ожидается один активный провайдер регистрации AD через LDAPS с WRITABLE, Import Users и Sync Registrations.
   Users DN соответствует корню домена, относительный путь равен `OU=Clients`, UUID — `objectGUID`.
-  Мапперы записывают username в sAMAccountName и cn, email в mail. Фильтр содержит одно прямое
+  Мапперы записывают username в sAMAccountName, email в mail. Фильтр содержит одно прямое
   условие членства в целевой группе. Суффикс UPN берётся из корня домена.
 - Плейбук рассчитан на существующую пару с `node: 1` и `node: 2` в группе docker. Оба контейнера
   Keycloak должны работать на идентичных образах. Используйте обычный запуск `start` и Docker Compose v2.
   Понадобится образ JDK 21, по умолчанию `eclipse-temurin:21-jdk`. Параметр `kc_jdk_image` задаёт
   собственный репозиторий или образ по digest. Пароли AD и Keycloak для сборки не нужны.
+
+### Как Keycloak заполняет cn
+
+При `RDN LDAP attribute = cn` скрипт распознаёт два варианта. Существующие мапперы он только читает.
+
+| Маппер | Что происходит в AD |
+|---|---|
+| User Attribute, `username → cn` | При создании Keycloak записывает технический логин в cn, в том числе при Read Only у этого маппера. |
+| Full Name, `cn`, Read Only выключен | Сначала Keycloak подставляет логин. После заполнения профиля он может переименовать объект по имени и фамилии. Проверьте право переименования в целевой OU. |
+
+Во втором случае ищите запись по sAMAccountName или mail. Изменение CN не меняет технический
+логин. Если обязательный атрибут откладывает создание объекта до заполнения профиля,
+начальный CN уже может отличаться от логина. Скрипт блокирует такое сочетание с Full Name.
+При отсутствии подходящего маппера или конфликте нескольких источников одного атрибута
+проверьте строки `LDAP` в выводе и раздел User federation → провайдер → Mappers.
+Не добавляйте второй маппер cn поверх существующего Full Name.
 
 ## Установка на действующей паре
 
@@ -99,7 +116,7 @@ kc=(python3 technical-login/configure.py --url https://sso.example.org \
 Первая команда читает настройки. Перед второй проверьте распечатанные OU, группу, суффикс UPN
 и политику подтверждения email. Имя в `--group` должно совпасть с CN в фильтре.
 Запускайте активацию один раз на realm, независимо от количества узлов.
-Он создаёт копию потока, проверяет шаги и сохраняет файл `.technical-login-state.json` в
+Скрипт создаёт копию потока, проверяет шаги и сохраняет файл `.technical-login-state.json` в
 текущем каталоге с правами 0600 до переключения. Храните файл вне Git. Можно указать
 другой путь через `--state`. Повторный запуск с тем же файлом сверяет конфигурацию.
 При частичном сбое создания копии может остаться непривязанный поток `technical-login-…`.
@@ -131,11 +148,15 @@ kc=(python3 technical-login/configure.py --url https://sso.example.org \
 ## Тест вне боевого контура
 
 ```bash
+python3 -m unittest discover -s technical-login/tests
 sh technical-login/build.sh /opt/keycloak
-bash technical-login/integration/run.sh /tmp/keycloak-26.8.4.zip /tmp/unboundid-ldapsdk-7.0.3.jar
+for mode in username read-only full-name; do
+    TEST_CN_MAPPING="$mode" bash technical-login/integration/run.sh \
+        /tmp/keycloak-26.8.3.zip /tmp/unboundid-ldapsdk-7.0.3.jar || break
+done
 ```
 
-Для второго теста нужны JDK 21 с keytool, unzip, Python с requests и beautifulsoup4, архив дистрибутива
+Для интеграционного теста нужны JDK 21 с keytool, unzip, Python с requests и beautifulsoup4, архив дистрибутива
 Keycloak и UnboundID LDAP SDK. Тест использует только loopback на портах 18380 и 16360,
 создаёт временный realm и LDAPS-каталог с эмуляцией части атрибутов AD.
 Он проверяет длинный адрес, подстановку чужого имени, ошибки ввода, запись UPN и группы,
