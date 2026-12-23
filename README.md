@@ -4,7 +4,9 @@
 
 **Плагин для Active Directory** · [Регистрация по email](technical-login/README.md) · [Диагностика и откат](technical-login/OPERATIONS.md) · [Устройство и тесты](technical-login/DEVELOPMENT.md)
 
-- Keycloak в Docker (`quay.io/keycloak/keycloak:latest`), `network_mode: host`
+**Для действующей установки** · [Перенос каталогов и обновление без latest](tools/README.md)
+
+- Keycloak в Docker с версией из `kc_version`, `network_mode: host`
 - Кластер на встроенном Infinispan: узлы находят друг друга через таблицу в БД (`jdbc-ping`),
   межузловой трафик шифруется mTLS (по умолчанию в Keycloak 26.x)
 - Внешняя БД MariaDB
@@ -35,6 +37,7 @@
 ```
 install_keycloak.yaml            # плейбук: firewall + деплой + rolling restart + очистка
 install_technical_login.yaml     # установка плагина на действующую пару без обновления Keycloak
+tools/migrate_controller.py       # разовый перенос файлов на управляющей машине Ansible
 technical-login/                 # провайдер регистрации, настройка realm, документация и тесты
 tasks/technical_login*.yml       # сборка JAR и последовательный запуск узлов
 inventory.example.yml            # пример inventory (скопировать в inventory.yml)
@@ -78,6 +81,8 @@ cp files/keycloak/keycloak.env.example files/keycloak/keycloak.env
 
 | Переменная | Назначение |
 |---|---|
+| `kc_version` | Обязательный точный тег Keycloak формата `X.Y.Z`. Укажите текущую версию при переносе и выбранную версию при обновлении. |
+| `kc_technical_login` | Значение `true` включает сборку плагина. Уже установленный плагин также определяется по управляемому override. |
 | `kc_hostname` | внешний URL, например `https://sso.example.org` |
 | `kc_db_url` | подключение к MariaDB (`jdbc:mariadb://…/keycloak`) |
 | `dns_server`, `kc_timezone` | DNS и часовой пояс контейнера |
@@ -102,6 +107,16 @@ cp files/keycloak/keycloak.env.example files/keycloak/keycloak.env
 
 ## Развертывание
 
+Перед первым запуском после обновления репозитория добавьте `kc_version` в существующий
+`vars/keycloak.yml`. Выберите версию, которую действительно хотите установить.
+Проверка с тегом `kc_preflight` сверяет версию из настроек, inventory и наличие локальных файлов.
+
+```bash
+ansible-playbook -i inventory.yml install_keycloak.yaml --tags kc_preflight
+```
+
+Для полного развёртывания выполните
+
 ```bash
 ansible-playbook -i inventory.yml install_keycloak.yaml            # + --ask-vault-pass, если используете vault
 ```
@@ -109,7 +124,7 @@ ansible-playbook -i inventory.yml install_keycloak.yaml            # + --ask-vau
 Что делает плейбук:
 1. Ставит nftables, раскладывает `/etc/nftables.d/keycloak.nft` (с проверкой синтаксиса) и применяет его.
 2. Генерирует `docker-compose.yaml`, копирует CA и keytab в `/docker-compose/keycloak`.
-3. Скачивает свежий образ.
+3. Скачивает образ с указанным тегом. Для установки с плагином пересобирает JAR под этот образ.
 4. Перезапускает **узел 1** и ждет `/health/ready`, затем перезапускает **узел 2** и ждет его готовности —
    один узел всегда остается в работе.
 5. Без расширения технических логинов запускает `docker system prune -a` и `docker volume prune -a`.
@@ -148,11 +163,11 @@ nft list table inet keycloak
 
 ## Обновление
 
-Образ используется с тегом `latest`: каждый прогон плейбука ставит последнюю версию.
-Перед прогоном, который может принести новую **минорную** версию (например, 26.8 → 26.9):
-- сделайте бэкап БД — при старте Keycloak может мигрировать схему;
-- прочитайте [upgrading guide](https://www.keycloak.org/docs/latest/upgrading/): если узлы разных версий
-  не совместимы, второй узел не войдет в кластер. Тогда остановите оба узла и поднимите их по одному.
+Обновление Git меняет код автоматизации. Версию сервера задаёт `kc_version` в локальном
+`vars/keycloak.yml`. Плейбук отклоняет `latest` и неполные версии до изменений на узлах.
+Перед запуском проверьте резервную копию БД и [совместимость версий](https://www.keycloak.org/server/update-compatibility).
+При несовместимых версиях запланируйте остановку всех старых узлов до запуска первого нового.
+[Порядок обновления и контроль](tools/README.md#следующее-обновление).
 
 ## Диагностика
 

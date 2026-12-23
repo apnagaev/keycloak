@@ -10,6 +10,29 @@
     dir_compose: '/docker-compose/{{ service }}'
     kc_http_port: 28080
 
+  pre_tasks:
+    - name: Validate release, inventory and local Keycloak files before deployment
+      tags: [kc_preflight]
+      block:
+        - name: Require a pinned release and both numbered nodes
+          ansible.builtin.assert:
+            that:
+              - (kc_version | default('') | string) is match('^[0-9]+[.][0-9]+[.][0-9]+$')
+              - ansible_play_hosts_all | length == 2
+              - ansible_play_hosts_all | map('extract', hostvars, 'node') | map('int') | sort | list == [1, 2]
+              - (nodeip | default('') | string | length) > 0
+              - kc_ca_cert is defined and kc_keytab is defined
+            fail_msg: 'Проверьте kc_version (X.Y.Z), kc_ca_cert, kc_keytab, два узла docker, node и nodeip.'
+        - name: Check controller files without displaying their contents
+          ansible.builtin.assert:
+            that:
+              - (playbook_dir ~ '/files/keycloak/' ~ item) is file
+            fail_msg: 'Нет локального файла files/keycloak/{{ item }}'
+          loop: "{{ ['keycloak.env', kc_ca_cert, kc_keytab] | reject('equalto', '') | list }}"
+        - name: Report selected Keycloak release
+          ansible.builtin.debug:
+            msg: "Keycloak {{ kc_version }}, node {{ node }}"
+
   handlers:
     # Применяем только свою таблицу. НЕ делаем systemctl reload nftables:
     # в стандартном /etc/nftables.conf есть "flush ruleset", он снесет правила Docker.
@@ -118,7 +141,7 @@
     command: docker compose up -d --force-recreate
     args:
       chdir: '{{ dir_compose }}'
-    when: node == 1
+    when: node | int == 1
 
   # Check ready
   - name: Check node1 ready
@@ -128,13 +151,13 @@
     until: kc_ready.status == 200
     retries: 30
     delay: 5
-    when: node == 1
+    when: node | int == 1
 
   - name: Docker-compose run 2
     command: docker compose up -d --force-recreate
     args:
       chdir: '{{ dir_compose }}'
-    when: node == 2
+    when: node | int == 2
 
   - name: Check node2 ready
     uri:
@@ -143,7 +166,7 @@
     until: kc_ready.status == 200
     retries: 30
     delay: 5
-    when: node == 2
+    when: node | int == 2
 
   - name: Docker clear
     when: not kc_build_spi

@@ -8,6 +8,9 @@ vars/*.yml
 !vars/*.example.yml
 *.env
 *.crt
+files/keycloak/*.pem
+files/keycloak/*.cer
+files/keycloak/*.der
 vault*.yml
 .vault_pass*
 *.retry
