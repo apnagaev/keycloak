@@ -12,7 +12,7 @@
 | До переноса | После переноса |
 |---|---|
 | `/ansible/keycloak-technical` | `/ansible/keycloak` вместе с `.git`, плагином и существующим файлом `.technical-login-state.json` |
-| `/ansible/vars/keycloak.yml` | Копия в `/ansible/keycloak/vars/keycloak.yml` с указанием версии и `kc_technical_login: true` |
+| `/ansible/vars/keycloak.yml` | Копия в `/ansible/keycloak/vars/keycloak.yml` с тегом образа и `kc_technical_login: true` |
 | `/ansible/files/keycloak/keycloak.env`, CA и keytab | Копии в `/ansible/keycloak/files/keycloak/` с правами `0600` |
 | `/ansible/hosts`, `/ansible/keys/`, `/ansible/ansible.cfg` | Остаются по прежним путям |
 | Старые локальные шаблоны, настройки и плейбук | Остаются на месте. Для последующих запусков используйте файлы в `/ansible/keycloak` |
@@ -47,11 +47,16 @@ ansible docker -i hosts -b -m command -a 'docker exec keycloak /opt/keycloak/bin
 
 ```bash
 cd /ansible
-python3 keycloak-technical/tools/migrate_controller.py --current-version 26.8.3
+python3 keycloak-technical/tools/migrate_controller.py --current-version 26.8.4
 ```
 
-По умолчанию скрипт печатает пути и проверяет настройки без записи. Версия в аргументе
-задаётся оператором. Скрипт не запрашивает её из Docker. Если уже существует
+По умолчанию скрипт печатает пути и проверяет настройки без записи. В `--current-version`
+передайте номер версии, полученный на обоих узлах. Слово `latest` здесь не подходит.
+Отдельная строка `kc_version=latest` показывает тег для следующих полных запусков.
+Если `kc_version` отсутствует, при переносе скрипт добавит `kc_version: "latest"`.
+Явная версия, совпадающая с текущей, сохранится. Для перехода на `latest` в этом случае
+измените только `kc_version` в новом локальном `vars/keycloak.yml` после переноса.
+Если уже существует
 `/ansible/keycloak`, изменены отслеживаемые файлы, не хватает локальных настроек или
 совпадают имена файлов с разным содержимым, скрипт останавливается.
 Не подменяйте рабочие настройки примерами из репозитория.
@@ -60,7 +65,7 @@ python3 keycloak-technical/tools/migrate_controller.py --current-version 26.8.3
 
 ```bash
 cd /ansible
-python3 keycloak-technical/tools/migrate_controller.py --current-version 26.8.3 --apply
+python3 keycloak-technical/tools/migrate_controller.py --current-version 26.8.4 --apply
 ```
 
 Архив `/var/backups/keycloak-ansible/controller-…/before.tar.gz` содержит прежний клон
@@ -82,7 +87,7 @@ git -C keycloak rev-parse HEAD origin/main
 ansible-playbook -i hosts keycloak/install_keycloak.yaml --tags kc_preflight
 ```
 
-Ожидаются два одинаковых хеша, нужная версия и два узла с `changed=0` и `failed=0`.
+Ожидаются два одинаковых хеша, выбранный тег образа и два узла с `changed=0` и `failed=0`.
 Тег запускает только сбор фактов и проверку входных данных. Он не проверяет наличие
 образа в реестре, совместимость обновления или полномочия в AD. На этом перенос завершён.
 **Запуск полного плейбука для переноса не нужен.**
@@ -92,9 +97,9 @@ ansible-playbook -i hosts keycloak/install_keycloak.yaml --tags kc_preflight
 1. Обновите копию Git и изучите изменения. Проверьте резервные копии базы MariaDB и
    конфигурации. Изучите [руководство по обновлению](https://www.keycloak.org/docs/latest/upgrading/)
    и [проверку совместимости](https://www.keycloak.org/server/update-compatibility).
-2. Проверьте новую версию с плагином на стенде. Укажите выбранный тег полностью в
-   `/ansible/keycloak/vars/keycloak.yml`, например `kc_version: "26.8.3"`. Сохраните
-   `kc_technical_login: true`. Для проверки запустите
+2. Проверьте новую версию с плагином на стенде. Для загрузки актуального образа оставьте
+   `kc_version: "latest"` и `kc_technical_login: true` в `/ansible/keycloak/vars/keycloak.yml`.
+   Для воспроизводимого развёртывания можно указать точный тег `X.Y.Z`. Выполните проверку
 
 ```bash
 cd /ansible
@@ -102,9 +107,11 @@ git -C keycloak pull --ff-only
 ansible-playbook -i hosts keycloak/install_keycloak.yaml --tags kc_preflight
 ```
 
-3. Запускайте поочерёдное обновление только для совместимой пары версий. При необходимости
-   полного перезапуска сначала остановите все узлы старой версии в согласованное окно.
-   Плейбук сам не определяет совместимость версий и не останавливает заранее весь кластер.
+3. При полном запуске плейбук скачивает образ и для `latest` показывает фактический переход
+   версий. Если тег указывает на другую серию, плейбук остановится перед перезапуском
+   работающего кластера. Проверьте требования новой версии и резервную копию БД. Для перехода
+   между сериями потребуется согласованное окно с остановкой всех старых узлов. Плейбук
+   не останавливает весь кластер автоматически.
 
 ```bash
 cd /ansible

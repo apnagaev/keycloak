@@ -1,6 +1,7 @@
 - hosts: docker
   become: yes
   any_errors_fatal: true
+  strategy: linear
   # Адреса, домен и имена файлов вашей инсталляции — в vars/keycloak.yml (не в git).
   # Шаблон: vars/keycloak.example.yml. Пароли — в files/keycloak/keycloak.env (тоже вне git).
   vars_files:
@@ -14,24 +15,24 @@
     - name: Validate release, inventory and local Keycloak files before deployment
       tags: [kc_preflight]
       block:
-        - name: Require a pinned release and both numbered nodes
+        - name: Validate the image tag and both numbered nodes
           ansible.builtin.assert:
             that:
-              - (kc_version | default('') | string) is match('^[0-9]+[.][0-9]+[.][0-9]+$')
+              - (kc_version | default('latest') | string) is match('^(latest|[0-9]+[.][0-9]+[.][0-9]+)\Z')
               - ansible_play_hosts_all | length == 2
               - ansible_play_hosts_all | map('extract', hostvars, 'node') | map('int') | sort | list == [1, 2]
               - (nodeip | default('') | string | length) > 0
               - kc_ca_cert is defined and kc_keytab is defined
-            fail_msg: 'Проверьте kc_version (X.Y.Z), kc_ca_cert, kc_keytab, два узла docker, node и nodeip.'
+            fail_msg: 'Проверьте kc_version (latest или X.Y.Z), kc_ca_cert, kc_keytab, два узла docker, node и nodeip.'
         - name: Check controller files without displaying their contents
           ansible.builtin.assert:
             that:
               - (playbook_dir ~ '/files/keycloak/' ~ item) is file
             fail_msg: 'Нет локального файла files/keycloak/{{ item }}'
           loop: "{{ ['keycloak.env', kc_ca_cert, kc_keytab] | reject('equalto', '') | list }}"
-        - name: Report selected Keycloak release
+        - name: Report selected Keycloak image tag
           ansible.builtin.debug:
-            msg: "Keycloak {{ kc_version }}, node {{ node }}"
+            msg: "Keycloak {{ kc_version | default('latest') }}, node {{ node }}"
 
   handlers:
     # Применяем только свою таблицу. НЕ делаем systemctl reload nftables:
@@ -108,6 +109,57 @@
       chdir: '{{ dir_compose }}'
     changed_when: false
 
+  # A moving tag can resolve to different builds or cross a release series.
+  # Read version.txt without starting a second Keycloak or connecting to its DB.
+  - name: Check the release selected by latest before restarting either node
+    when: (kc_version | default('latest')) == 'latest'
+    block:
+      - name: Read the downloaded image ID and the target and running releases
+        ansible.builtin.shell: |
+          set -eu
+          image=$(docker image inspect --format '{% raw %}{{.Id}}{% endraw %}' "$(docker compose config --images)")
+          tmp=$(mktemp -d)
+          probe=
+          cleanup() {
+            if [ -n "$probe" ]; then docker rm -v "$probe" >/dev/null; fi
+            rm -rf "$tmp"
+          }
+          trap cleanup EXIT
+          probe=$(docker create "$image")
+          docker cp "$probe:/opt/keycloak/version.txt" "$tmp/target"
+          printf '%s\n' "$image"
+          awk 'NF {print $NF; exit}' "$tmp/target"
+          live=$(docker ps -q --filter 'name=^/keycloak$')
+          if [ -n "$live" ]; then
+            docker cp "$live:/opt/keycloak/version.txt" "$tmp/live"
+            awk 'NF {print $NF; exit}' "$tmp/live"
+          else
+            echo stopped
+          fi
+        args:
+          chdir: "{{ dir_compose }}"
+        register: kc_latest
+        changed_when: false
+
+      - name: Prevent mixed images and incompatible rolling upgrades
+        vars:
+          target: "{{ kc_latest.stdout_lines[1] }}"
+          live: "{{ kc_latest.stdout_lines[2] }}"
+        ansible.builtin.assert:
+          that:
+            - kc_latest.stdout_lines | length == 3
+            - kc_latest.stdout_lines[0] == hostvars[ansible_play_hosts_all[0]].kc_latest.stdout_lines[0]
+            - target is match('^[0-9]+[.][0-9]+[.][0-9]+$')
+            - >-
+              live == 'stopped' or live == target or
+              (live is match('^[0-9]+[.][0-9]+[.][0-9]+$') and
+               live.split('.')[:2] == target.split('.')[:2] and
+               live is version('26.6.0', '>=') and target is version(live, '>'))
+          success_msg: "Keycloak {{ live }} → {{ target }} (latest)"
+          fail_msg: >-
+            Keycloak {{ live }} → {{ target }}. Сверьте образы на обоих узлах.
+            Для смены серии проверьте совместимость и запланируйте остановку всех старых узлов.
+
   # Preserve an existing installation when updating Keycloak. Recompile for the pulled image.
   - name: Detect previously deployed technical registration
     ansible.builtin.stat:
@@ -137,8 +189,9 @@
     ansible.builtin.include_tasks: tasks/technical_login.yml
     when: kc_build_spi
 
+  # Use the same image as the build even if the registry's latest tag has moved.
   - name: Docker-compose run 1
-    command: docker compose up -d --force-recreate
+    command: docker compose up -d --force-recreate --pull never
     args:
       chdir: '{{ dir_compose }}'
     when: node | int == 1
@@ -154,7 +207,7 @@
     when: node | int == 1
 
   - name: Docker-compose run 2
-    command: docker compose up -d --force-recreate
+    command: docker compose up -d --force-recreate --pull never
     args:
       chdir: '{{ dir_compose }}'
     when: node | int == 2

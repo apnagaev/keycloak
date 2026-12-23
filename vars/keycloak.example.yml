@@ -1,7 +1,7 @@
 # Настройки вашей инсталляции Keycloak. Скопируйте в vars/keycloak.yml (он в .gitignore) и подставьте свои значения.
 # Логины и пароли сюда не кладите: они в files/keycloak/keycloak.env (тоже вне git).
 
-kc_version: "26.8.3"  # Пример. Перед первым запуском укажите версию действующего кластера.
+kc_version: "latest"  # Можно закрепить точный тег X.Y.Z, например "26.8.4".
 # kc_technical_login: true  # Включите для кластера с плагином регистрации.
 
 kc_hostname: https://sso.example.org                       # внешний адрес Keycloak

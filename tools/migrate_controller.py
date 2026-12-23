@@ -73,9 +73,12 @@ def settings(raw, version):
     )
     missing = [k for k in required if k not in config]
     require(not missing, "В vars/keycloak.yml не хватает полей " + ", ".join(missing))
+    # The observed running version and the image tag for future pulls are separate.
+    # Keep an explicit pin only when it matches the operator's version check.
+    tag = config.get("kc_version", "latest")
     require(
-        config.get("kc_version", version) == version,
-        "kc_version отличается от указанной текущей версии. Сверьте версии на обоих узлах.",
+        tag in ("latest", version),
+        "kc_version отличается от текущей версии. Сверьте тег в vars/keycloak.yml и обе версии узлов.",
     )
     require(
         config.get("kc_technical_login", True) is True,
@@ -83,7 +86,7 @@ def settings(raw, version):
     )
     additions = []
     if "kc_version" not in config:
-        additions.append(f'kc_version: "{version}"')
+        additions.append('kc_version: "latest"')
     if "kc_technical_login" not in config:
         additions.append("kc_technical_login: true")
     if additions:
@@ -93,11 +96,11 @@ def settings(raw, version):
         )
         raw = raw.rstrip(b"\r\n") + b"\n\n" + ("\n".join(additions) + "\n").encode()
         try:
-            expected = dict(config, kc_version=version, kc_technical_login=True)
+            expected = dict(config, kc_version=tag, kc_technical_login=True)
             require(yaml.safe_load(raw) == expected, "Не удалось безопасно дополнить vars/keycloak.yml.")
         except yaml.YAMLError:
             sys.exit("Не удалось безопасно дополнить vars/keycloak.yml.")
-    return config, raw
+    return dict(config, kc_version=tag, kc_technical_login=True), raw
 
 
 def plan(root, repo, version):
@@ -106,6 +109,7 @@ def plan(root, repo, version):
     local_vars = Path("vars/keycloak.yml")
     source = select_file([repo / local_vars, root / local_vars, legacy / local_vars])
     cfg, data = settings(source.read_bytes(), version)
+    print("Тег для следующих запусков плейбука • kc_version=" + cfg["kc_version"])
     paths[local_vars] = (source, data)
     names = ["keycloak.env"]
     for key in ("kc_ca_cert", "kc_keytab"):
@@ -244,10 +248,10 @@ def main():
         "Есть локальные правки или новые файлы. Сверьте git status --short, не добавляйте секреты в Git.",
     )
     require(
-        "{{ kc_version }}" in (repo / "files/keycloak/keycloak.yaml.j2").read_text(),
+        "{{ kc_version | default('latest') }}" in (repo / "files/keycloak/keycloak.yaml.j2").read_text(),
         "Установлен старый шаблон. Сначала обновите main.",
     )
-    print("Версия из --current-version", args.current_version, "• kc_technical_login=true")
+    print("Текущая версия по данным оператора", args.current_version, "• kc_technical_login=true")
     paths = plan(root, repo, args.current_version)
     if not args.apply:
         print("Проверка завершена. Файлы не изменены. Для переноса добавьте --apply.")

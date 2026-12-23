@@ -59,7 +59,7 @@ class ControllerTests(unittest.TestCase):
             "--root",
             str(self.root),
             "--current-version",
-            "26.8.3",
+            "26.8.4",
             "--backup-dir",
             str(self.root.parent / "backups"),
             *extra,
@@ -78,7 +78,7 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(controller.git(self.dst, "status", "--porcelain"), b"")
         self.assertEqual((self.dst / ".technical-login-state.json").read_text(), "saved-state")
         cfg = yaml.safe_load((self.dst / "vars/keycloak.yml").read_text())
-        self.assertEqual(cfg["kc_version"], "26.8.3")
+        self.assertEqual(cfg["kc_version"], "latest")
         self.assertIs(cfg["kc_technical_login"], True)
         for f in self.legacy.iterdir():
             dest = self.dst / "files/keycloak" / f.name
@@ -113,8 +113,17 @@ class ControllerTests(unittest.TestCase):
         self.assertFalse((self.src / "files/keycloak/keycloak.env").exists())
         self.assertFalse(self.dst.exists())
 
+    def test_keep_explicit_tag_and_avoid_duplicate_keys(self):
+        for tag in ("latest", "26.8.4"):
+            with self.subTest(tag=tag):
+                raw = self.config.read_bytes() + f'kc_version: "{tag}"\n'.encode()
+                cfg, updated = controller.settings(raw, "26.8.4")
+                self.assertEqual(cfg["kc_version"], tag)
+                self.assertEqual(updated.count(b"kc_version:"), 1)
+                self.assertEqual(controller.settings(updated, "26.8.4")[1], updated)
+
     def test_refuse_wrong_version_and_dirty_checkout(self):
-        self.config.write_text(self.config.read_text() + 'kc_version: "latest"\n')
+        self.config.write_text(self.config.read_text() + 'kc_version: "26.8.3"\n')
         with self.assertRaisesRegex(SystemExit, "kc_version"):
             self.run_tool()
         (self.src / "untracked.txt").touch()

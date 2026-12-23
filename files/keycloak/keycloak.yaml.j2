@@ -30,7 +30,7 @@ services:
       KC_CACHE_STACK: 'jdbc-ping'
       QUARKUS_THREAD_POOL_QUEUE_SIZE: 1000
       JAVA_OPTS_APPEND: "-Djgroups.bind.address={{ nodeip }} -Xms512m -Xmx2048m"
-    image: "quay.io/keycloak/keycloak:{{ kc_version }}"
+    image: "quay.io/keycloak/keycloak:{{ kc_version | default('latest') }}"
     restart: unless-stopped
 {% if kc_ca_cert or kc_keytab %}
     volumes:
