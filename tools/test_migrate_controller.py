@@ -129,3 +129,114 @@ class ControllerTests(unittest.TestCase):
         (self.src / "untracked.txt").touch()
         with self.assertRaisesRegex(SystemExit, "локальные правки"):
             self.run_tool("--apply")
+
+    def old_layout(self):
+        self.config.unlink()
+        (self.legacy / "keycloak.env").unlink()
+        values = {
+            "kc_nodes": ["192.0.2.1", "192.0.2.2"],
+            "kc_proxies": ["192.0.2.3"],
+            "kc_monitoring": ["192.0.2.4"],
+            "kc_http_port": 28080,
+        }
+        (self.root / "install_keycloak.yaml").write_text(
+            yaml.safe_dump([{"hosts": "docker", "vars": values}])
+        )
+        service = {
+            "dns": ["192.0.2.5"],
+            "volumes": ["./custom.pem:/opt/keycloak/custom.pem", "./server.keytab:/etc/krb5.keytab:ro"],
+            "environment": {
+                "KC_HOSTNAME": "https://sso.example.test",
+                "KC_DB": "mariadb",
+                "KC_DB_URL": "jdbc:mariadb://db.example.test:3306/keycloak",
+                "KC_DB_USERNAME": "test-db",
+                "KC_DB_PASSWORD": "private-test-value #1 $$text",
+                "KC_BOOTSTRAP_ADMIN_USERNAME": "test-admin",
+                "KC_BOOTSTRAP_ADMIN_PASSWORD": "private-test-value",
+                "KC_PROXY_TRUSTED_ADDRESSES": "192.0.2.3,172.16.0.0/12",
+                "TZ": "Europe/Moscow",
+                "KC_TRUSTSTORE_PATHS": "/opt/keycloak/custom.pem",
+                "KC_HTTP_PORT": 28080,
+                "JAVA_OPTS_APPEND": "-Djgroups.bind.address={{ nodeip }}",
+            },
+        }
+        template = self.legacy / "keycloak.yaml.j2"
+        template.write_text(yaml.safe_dump({"services": {"keycloak": service}}))
+        return template
+
+    def test_from_legacy_preserves_sources_and_separates_credentials(self):
+        self.old_layout()
+        for name in ("keycloak1.yaml", "keycloak2.yaml", "ca.jks", "cache-ispn-jdbc-ping.xml"):
+            (self.legacy / name).write_bytes(b"archived-only")
+        original = {f.name: f.read_bytes() for f in self.legacy.iterdir()}
+        with self.assertRaisesRegex(SystemExit, "from-legacy"):
+            self.run_tool("--apply")
+        self.run_tool("--from-legacy")
+        self.assertFalse((self.root.parent / "backups").exists())
+        self.assertFalse((self.src / "vars/keycloak.yml").exists())
+        self.assertFalse((self.src / "files/keycloak/keycloak.env").exists())
+        self.run_tool("--from-legacy", "--apply")
+        cfg_path = self.dst / "vars/keycloak.yml"
+        cfg = yaml.safe_load(cfg_path.read_bytes())
+        self.assertEqual(cfg["kc_version"], "latest")
+        self.assertIs(cfg["kc_technical_login"], True)
+        self.assertEqual(cfg["kc_nodes"], ["192.0.2.1", "192.0.2.2"])
+        self.assertEqual(cfg["kc_proxies"], ["192.0.2.3"])
+        self.assertEqual(cfg["kc_ca_cert"], "custom.pem")
+        self.assertEqual(cfg["kc_keytab"], "server.keytab")
+        self.assertEqual(cfg["dns_server"], "192.0.2.5")
+        self.assertNotIn("private-test-value", cfg_path.read_text())
+        env = self.dst / "files/keycloak/keycloak.env"
+        self.assertIn("KC_DB_PASSWORD='private-test-value #1 $text'\n", env.read_text())
+        self.assertEqual(env.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(cfg_path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(controller.git(self.dst, "status", "--porcelain"), b"")
+        archive = next((self.root.parent / "backups").glob("*/before.tar.gz"))
+        with tarfile.open(archive) as tar:
+            for name, data in original.items():
+                self.assertEqual(tar.extractfile("files/keycloak/" + name).read(), data)
+                self.assertEqual((self.legacy / name).read_bytes(), data)
+                if data == b"archived-only":
+                    self.assertFalse((env.parent / name).exists())
+
+    def test_legacy_reject_conflicts_and_unresolved_parameters(self):
+        template = self.old_layout()
+        original = template.read_text()
+        env = self.legacy / "keycloak.env"
+        env.write_text("different")
+        with self.assertRaisesRegex(SystemExit, "keycloak.env"):
+            self.run_tool("--from-legacy", "--apply")
+        env.unlink()
+        for field, value in (
+            ("KC_DB_PASSWORD", "$DB_PASSWORD"),
+            ("KC_DB_PASSWORD", "{{ secret }}"),
+            ("KC_PROXY_TRUSTED_ADDRESSES", "192.0.2.99,172.16.0.0/12"),
+            ("KC_TRUSTSTORE_PATHS", "/opt/keycloak/ca.jks"),
+        ):
+            data = yaml.safe_load(original)
+            data["services"]["keycloak"]["environment"][field] = value
+            template.write_text(yaml.safe_dump(data))
+            with self.assertRaises(SystemExit) as exc:
+                self.run_tool("--from-legacy", "--apply")
+            self.assertNotIn("private-test-value", str(exc.exception))
+        self.assertFalse(self.dst.exists())
+        self.assertFalse((self.root.parent / "backups").exists())
+
+    def test_legacy_rejects_duplicate_or_invalid_yaml_without_source_lines(self):
+        template = self.old_layout()
+        for value in ("x: private-test-value\nx: other", "x: [private-test-value"):
+            template.write_text(value)
+            with self.assertRaisesRegex(SystemExit, "Проверьте YAML") as exc:
+                self.run_tool("--from-legacy", "--apply")
+            self.assertNotIn("private-test-value", str(exc.exception))
+
+    def test_legacy_rollback_after_bad_syntax(self):
+        template = self.old_layout()
+        original = template.read_bytes()
+        self.check.write_text("#!/bin/sh\nexit 1\n")
+        with self.assertRaisesRegex(SystemExit, "syntax-check"):
+            self.run_tool("--from-legacy", "--apply")
+        self.assertEqual(template.read_bytes(), original)
+        self.assertFalse((self.src / "vars/keycloak.yml").exists())
+        self.assertFalse((self.src / "files/keycloak/keycloak.env").exists())
+        self.assertFalse(self.dst.exists())
