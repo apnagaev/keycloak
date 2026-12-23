@@ -1,5 +1,6 @@
 - hosts: docker
   become: yes
+  any_errors_fatal: true
   # Адреса, домен и имена файлов вашей инсталляции — в vars/keycloak.yml (не в git).
   # Шаблон: vars/keycloak.example.yml. Пароли — в files/keycloak/keycloak.env (тоже вне git).
   vars_files:
@@ -84,6 +85,35 @@
       chdir: '{{ dir_compose }}'
     changed_when: false
 
+  # Preserve an existing installation when updating Keycloak. Recompile for the pulled image.
+  - name: Detect previously deployed technical registration
+    ansible.builtin.stat:
+      path: "{{ dir_compose }}/compose.override.yaml"
+    register: kc_override
+
+  - name: Check registration override marker
+    ansible.builtin.command:
+      argv: [grep, -Fxq, '# Managed by Ansible (technical-login)', compose.override.yaml]
+    args:
+      chdir: "{{ dir_compose }}"
+    when: kc_override.stat.exists
+    changed_when: false
+    failed_when: kc_marker.rc not in [0, 1]
+    register: kc_marker
+
+  - name: Keep the same registration provider on both nodes
+    ansible.builtin.set_fact:
+      kc_build_spi: "{{ (kc_technical_login | default(false) | bool) or (kc_marker.rc | default(1) == 0) }}"
+
+  - name: Check consistent SPI deployment
+    ansible.builtin.assert:
+      that:
+        - kc_build_spi == hostvars[ansible_play_hosts_all[0]].kc_build_spi
+
+  - name: Build and verify technical registration before rolling restart
+    ansible.builtin.include_tasks: tasks/technical_login.yml
+    when: kc_build_spi
+
   - name: Docker-compose run 1
     command: docker compose up -d --force-recreate
     args:
@@ -116,6 +146,7 @@
     when: node == 2
 
   - name: Docker clear
+    when: not kc_build_spi
     command: "{{ item }}"
     loop:
       - docker system prune -a -f

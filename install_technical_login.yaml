@@ -1,0 +1,19 @@
+---
+- name: Stage technical registration on existing Keycloak nodes
+  hosts: docker
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  strategy: linear
+  vars:
+    dir_compose: /docker-compose/keycloak
+    kc_spionly: true
+  tasks:
+    - name: Prepare both hosts without pulling a new Keycloak or pruning Docker
+      ansible.builtin.import_tasks: tasks/technical_login.yml
+
+    - name: Restart one node at a time
+      ansible.builtin.include_tasks: tasks/technical_login_restart.yml
+      loop: [1, 2]
+      loop_control:
+        loop_var: kc_node

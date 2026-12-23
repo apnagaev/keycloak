@@ -11,3 +11,8 @@ vars/*.yml
 vault*.yml
 .vault_pass*
 *.retry
+
+# Local Keycloak build products and rollback settings
+*.jar
+.technical-login-state*.json
+__pycache__/

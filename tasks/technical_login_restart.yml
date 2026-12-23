@@ -1,0 +1,25 @@
+---
+- name: Activate and check node {{ kc_node }}
+  when: node | int == kc_node | int
+  block:
+    - name: Apply only the effective Keycloak service change
+      ansible.builtin.command: docker compose up -d --no-deps --pull never keycloak
+      args:
+        chdir: "{{ dir_compose }}"
+      register: kc_up
+      changed_when: "'Recreated' in kc_up.stderr or 'Started' in kc_up.stderr"
+
+    - name: Wait for local readiness before proceeding
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9000/health/ready
+        use_proxy: false
+      register: kc_ready
+      until: kc_ready.status | default(0) == 200
+      retries: 60
+      delay: 5
+
+    - name: Verify the provider is readable inside the running container
+      ansible.builtin.command: docker exec keycloak /bin/bash -c 'test -s /opt/keycloak/providers/technical-login.jar'
+      args:
+        chdir: "{{ dir_compose }}"
+      changed_when: false

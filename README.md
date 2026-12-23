@@ -2,6 +2,8 @@
 
 Отказоустойчивый Keycloak из двух узлов, разворачиваемый одним плейбуком Ansible.
 
+**Плагин для Active Directory** · [Регистрация по email](technical-login/README.md) · [Диагностика и откат](technical-login/OPERATIONS.md) · [Устройство и тесты](technical-login/DEVELOPMENT.md)
+
 - Keycloak в Docker (`quay.io/keycloak/keycloak:latest`), `network_mode: host`
 - Кластер на встроенном Infinispan: узлы находят друг друга через таблицу в БД (`jdbc-ping`),
   межузловой трафик шифруется mTLS (по умолчанию в Keycloak 26.x)
@@ -32,6 +34,9 @@
 
 ```
 install_keycloak.yaml            # плейбук: firewall + деплой + rolling restart + очистка
+install_technical_login.yaml     # установка плагина на действующую пару без обновления Keycloak
+technical-login/                 # провайдер регистрации, настройка realm, документация и тесты
+tasks/technical_login*.yml       # сборка JAR и последовательный запуск узлов
 inventory.example.yml            # пример inventory (скопировать в inventory.yml)
 vars/keycloak.example.yml        # домен, БД, адреса, имена файлов (скопировать в vars/keycloak.yml)
 files/keycloak/
@@ -107,7 +112,7 @@ ansible-playbook -i inventory.yml install_keycloak.yaml            # + --ask-vau
 3. Скачивает свежий образ.
 4. Перезапускает **узел 1** и ждет `/health/ready`, затем перезапускает **узел 2** и ждет его готовности —
    один узел всегда остается в работе.
-5. Чистит Docker: `system prune -a` и `volume prune -a`.
+5. Без расширения технических логинов запускает `docker system prune -a` и `docker volume prune -a`.
 
 > ⚠️ `docker volume prune -a` удаляет **все** тома, не используемые запущенными контейнерами,
 > в том числе именованные. Если на хостах есть другие сервисы с данными в томах — уберите эту строку.
@@ -165,3 +170,20 @@ journalctl -k -f | grep kc-drop                           # SRC= — кого д
 
 **В логах при старте** `Broken pipe` от `org.jgroups.protocols.TCP` и единичная `Query was empty` от MariaDB —
 нормальны при перезапуске узла.
+
+## Регистрация с техническим логином AD
+
+Пользователь регистрируется и входит по email. Для новой записи плагин генерирует
+короткий `sAMAccountName` вида `cl_e70a0d4c311f52be`. Действующие логины сохраняются.
+Плейбук устанавливает JAR на оба узла. Отдельная команда активирует новую форму для всего realm.
+
+> [!WARNING]
+> При создании учётной записи плагин добавляет её в группу AD из LDAP-фильтра
+> **до подтверждения email**. Проверьте права этой группы до активации.
+
+- [Настроить LDAP, установить плагин и активировать регистрацию](technical-login/README.md)
+- [Проверить запись в AD, разобраться с ошибкой или вернуть прежний поток](technical-login/OPERATIONS.md)
+- [Изучить код, собрать JAR и запустить тесты](technical-login/DEVELOPMENT.md)
+
+При следующем полном развёртывании `install_keycloak.yaml` увидит управляемый
+`compose.override.yaml`, пересоберёт JAR под загруженный образ и пропустит общую очистку Docker.
