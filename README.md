@@ -6,6 +6,8 @@
 
 **Для действующей установки** · [Перенос каталогов и обновление Keycloak](tools/README.md)
 
+**Каналы Nagaev Project** · [MAX](https://max.ru/channel_nagaevproject) · [Telegram](https://t.me/nagaevproject)
+
 - Keycloak в Docker, по умолчанию `quay.io/keycloak/keycloak:latest`, `network_mode: host`
 - Кластер на встроенном Infinispan: узлы находят друг друга через таблицу в БД (`jdbc-ping`),
   межузловой трафик шифруется mTLS (по умолчанию в Keycloak 26.x)
